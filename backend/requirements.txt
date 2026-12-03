@@ -1,0 +1,8 @@
+# Runtime - pure-Python or prebuilt wheels on Windows, macOS (Intel + Apple Silicon) and Linux
+opencv-python>=4.10        # YuNet + SFace live in the main package; opencv-contrib is NOT needed
+numpy>=1.26
+fastapi>=0.115
+uvicorn[standard]>=0.30
+python-multipart>=0.0.9
+pydantic>=2.7
+anthropic>=2.0             # Claude receptionist, scene descriptions, natural-language search (optional at runtime)

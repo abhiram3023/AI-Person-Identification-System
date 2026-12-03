@@ -1,0 +1,5 @@
+-r requirements.txt
+pytest>=8
+httpx>=0.27
+matplotlib>=3.8   # ROC plot in scripts/evaluate.py (optional)
+kagglehub>=0.3       # Kaggle datasets for scripts/evaluate.py --lfw and scripts/kaggle_demo.py
