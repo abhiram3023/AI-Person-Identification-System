@@ -81,6 +81,12 @@ class Settings:
     claude_effort: str = field(default_factory=lambda: _env("CLAUDE_EFFORT", "low"))
     # Set AGENT_MODE=scripted to force the offline, rule-based receptionist.
     agent_mode: str = field(default_factory=lambda: _env("AGENT_MODE", "auto"))
+    # Which LLM runs the receptionist and the search planner:
+    #   auto (default): Claude if ANTHROPIC_API_KEY is set, else the first free provider with a key
+    #   claude | groq | gemini | openrouter | ollama | none
+    llm_provider: str = field(default_factory=lambda: _env("LLM_PROVIDER", "auto").lower())
+    llm_model: str = field(default_factory=lambda: _env("LLM_MODEL", ""))  # overrides the provider default
+    llm_base_url: str = field(default_factory=lambda: _env("LLM_BASE_URL", ""))  # any other OpenAI-compatible server
 
     # --- Notifications ------------------------------------------------------------------------
     # Any Slack/Discord-compatible incoming-webhook URL. Optional.

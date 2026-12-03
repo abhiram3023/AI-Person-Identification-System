@@ -144,9 +144,12 @@ def expire_guests(ctx: AppContext) -> int:
 
 
 def run_retention(ctx: AppContext) -> dict:
+    from .visits import purge_stale_visit_samples
+
     paths = ctx.db.purge_older_than(ctx.settings.retention_days)
     ctx.media.delete(paths)
     guests = expire_guests(ctx)
-    if paths or guests:
-        ctx.db.audit("retention", "purge", {"sightings_snapshots": len(paths), "guests_expired": guests})
+    stale = purge_stale_visit_samples(ctx)  # faces of visitors whose request was never answered
+    if paths or guests or stale:
+        ctx.db.audit("retention", "purge", {"sightings_snapshots": len(paths), "guests_expired": guests, "unanswered_visit_faces": stale})
     return {"snapshots_removed": len(paths), "guests_expired": guests}

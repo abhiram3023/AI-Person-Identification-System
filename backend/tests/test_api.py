@@ -67,3 +67,47 @@ def test_video_upload_rejects_bad_type(client):
 def test_ask_endpoint_without_claude(client):
     r = client.post("/api/search/ask", json={"question": "When did Alice appear?"}).json()
     assert r["planner"] == "keywords" and r["results"] == []
+
+
+def _request_visit(ctx, host_id, face_seed=42):
+    """Simulate the kiosk: an unknown visitor passes liveness and asks to see a host."""
+    import json as _json
+    from app.services.agent import FrontDeskTools, VisitorContext
+    from conftest import near, unit
+
+    v = VisitorContext(person=None, similarity=None, liveness="passed", snapshot_path=None,
+                       face_samples=[(near(unit(face_seed), i), np.zeros((112, 112, 3), np.uint8)) for i in range(4)])
+    out = _json.loads(FrontDeskTools(ctx, v).request_host_approval("Abhiram", host_id, "general visit"))
+    return out["visit_id"]
+
+
+def test_approval_issues_guest_pass_after_visitor_left(client):
+    """Regression: the host approves from the dashboard after the kiosk conversation ended.
+    The visitor must still get a guest identity and be recognised next time."""
+    from conftest import near, unit
+
+    ctx = client.app.state.ctx
+    host = ctx.db.create_person("Atal")
+    vid = _request_visit(ctx, host)
+    assert len(ctx.db.visit_samples(vid)) == 4  # faces stored with the request, not just in the session
+    # no kiosk session exists any more; approve from the dashboard
+    r = client.post(f"/api/visits/{vid}/decision", json={"approve": True}).json()
+    assert r["guest_pass"] and r["guest_pass"]["name"] == "Abhiram" and r["guest_pass_error"] is None
+    guest = ctx.db.get_person(r["guest_pass"]["guest_person_id"])
+    assert guest["role"] == "guest" and guest["sample_count"] == 4 and guest["host_id"] == host
+    assert ctx.gallery.identify(near(unit(42), 77), ctx.settings.match_threshold).person_id == guest["id"]
+    assert ctx.db.visit_samples(vid) == []  # moved into the guest identity
+    # issuing again is a no-op
+    again = client.post(f"/api/visits/{vid}/issue-pass").json()
+    assert again["already_issued"] and again["guest_person_id"] == guest["id"]
+
+
+def test_denied_visit_deletes_captured_faces(client):
+    ctx = client.app.state.ctx
+    host = ctx.db.create_person("Atal")
+    guests_before = ctx.db.one("SELECT COUNT(*) n FROM people WHERE role='guest'")["n"]
+    vid = _request_visit(ctx, host, face_seed=43)
+    r = client.post(f"/api/visits/{vid}/decision", json={"approve": False}).json()
+    assert r["status"] == "denied" and r["guest_pass"] is None
+    assert ctx.db.visit_samples(vid) == []
+    assert ctx.db.one("SELECT COUNT(*) n FROM people WHERE role='guest'")["n"] == guests_before

@@ -4,6 +4,7 @@ export interface Health {
   face_engine: boolean;
   claude: boolean;
   claude_model: string | null;
+  llm: { provider: string | null; label: string | null; model: string | null };
   people: number;
   face_samples: number;
   match_threshold: number;
@@ -44,9 +45,18 @@ export interface Visit {
   host_name: string | null;
   purpose: string;
   status: "pending" | "approved" | "denied" | "checked_in";
+  checked_out_at?: string | null;
   snapshot_path: string | null;
   created_at: string;
   decided_at: string | null;
+}
+
+export interface GuestPass {
+  guest_person_id: number;
+  name: string;
+  valid_until: string | null;
+  hours: number | null;
+  already_issued?: boolean;
 }
 
 export interface Appearance {
@@ -132,10 +142,13 @@ export interface EnrollResult {
 export interface AskResult {
   question: string;
   planner: "claude" | "keywords";
-  plan: { people: string[]; unknown_only: boolean; together: boolean; text: string; start_s: number | null; end_s: number | null; explanation: string };
+  plan: { people: string[]; unknown_only: boolean; together: boolean; text: string; start_s: number | null; end_s: number | null; event?: "any" | "check_in" | "check_out" | "purpose"; explanation: string };
   unresolved_names: string[];
   answer: string;
   results: Appearance[];
+  desk_visits: Sighting[];
+  reasons?: { id: number; person_id: number; person_name: string; purpose: string; status: string; created_at: string; decided_at: string | null; host_name: string | null }[];
+  desk_events: { id: number; person_id: number; person_name: string; checked_in_at: string; checked_out_at: string | null; purpose: string; host_name: string | null }[];
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -175,7 +188,9 @@ export const api = {
   sightings: (limit = 200) => request<Sighting[]>(`/api/sightings?limit=${limit}`),
   audit: () => request<{ id: number; ts: string; actor: string; action: string; detail: string }[]>("/api/audit"),
   visits: (status?: string) => request<Visit[]>(`/api/visits${status ? `?status=${status}` : ""}`),
-  decide: (id: number, approve: boolean) => request<Visit>(`/api/visits/${id}/decision`, json("POST", { approve })),
+  decide: (id: number, approve: boolean) =>
+    request<Visit & { guest_pass: GuestPass | null; guest_pass_error: string | null }>(`/api/visits/${id}/decision`, json("POST", { approve })),
+  issuePass: (id: number) => request<GuestPass>(`/api/visits/${id}/issue-pass`, { method: "POST" }),
   videos: () => request<Video[]>("/api/videos"),
   video: (id: number) => request<Video>(`/api/videos/${id}`),
   uploadVideo: (file: File, describe: boolean, onProgress?: (p: number) => void) =>

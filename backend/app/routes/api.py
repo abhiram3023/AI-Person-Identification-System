@@ -18,6 +18,7 @@ from ..core import AppContext, decode_image
 from ..services import llm
 from ..services import people as people_svc
 from ..services import search as search_svc
+from ..services import visits as visits_svc
 from ..services.clustering import backfill_person
 from ..services.notifier import notify
 from ..services.video_index import register_video
@@ -39,6 +40,7 @@ def health(request: Request):
         "face_engine": ctx.engine is not None,
         "claude": llm.claude_configured(),
         "claude_model": ctx.settings.claude_model if llm.claude_configured() else None,
+        "llm": llm.describe(),  # {"provider": "groq", "label": "Groq", "model": "..."} or provider None = offline
         "people": ctx.gallery.people_count(),
         "face_samples": len(ctx.gallery),
         "match_threshold": ctx.settings.match_threshold,
@@ -201,9 +203,29 @@ async def decide(request: Request, visit_id: int, body: Decision):
     status = "approved" if body.approve else "denied"
     ctx.db.set_visit_status(visit_id, status)
     ctx.db.audit("host", f"visit.{status}", {"visit_id": visit_id, "host": visit["host_name"]})
+    guest_pass, pass_error = None, None
+    if body.approve:
+        # Issue the pass right here, so it never depends on the visitor still being at the kiosk.
+        try:
+            guest_pass = visits_svc.issue_guest_pass(ctx, visit_id, actor="host")
+        except ValueError as e:
+            pass_error = str(e)
+    else:
+        visits_svc.discard_visit_samples(ctx, visit_id)
     notify(ctx, "visit.decided", f"{visit['host_name']} {status} {visit['visitor_name']}", {"visit_id": visit_id, "status": status})
     await request.app.state.kiosks.visit_decided(visit_id, status)
-    return ctx.db.get_visit(visit_id)
+    return ctx.db.get_visit(visit_id) | {"guest_pass": guest_pass, "guest_pass_error": pass_error}
+
+
+@router.post("/visits/{visit_id}/issue-pass")
+def issue_pass(request: Request, visit_id: int):
+    """Re-try issuing the guest pass for an approved visit (e.g. one approved before this fix)."""
+    try:
+        return visits_svc.issue_guest_pass(C(request), visit_id, actor="host")
+    except KeyError:
+        raise HTTPException(404, "Visit not found")
+    except ValueError as e:
+        raise HTTPException(409, str(e))
 
 
 # ---------------------------------------------------------------------------------------- videos

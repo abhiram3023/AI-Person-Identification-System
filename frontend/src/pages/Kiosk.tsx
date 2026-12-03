@@ -39,41 +39,72 @@ export default function Kiosk({ health }: { health: Health | null }) {
   }, [lines, thinking]);
 
   /* ---------------- speech ---------------- */
+  // The microphone must never hear the receptionist's own voice: laptop speakers are close to
+  // the mic, and without these guards the kiosk transcribes its own reply ("...have a great
+  // visit") and answers itself in a loop.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const recRef = useRef<any>(null);
+  const lastAgentRef = useRef("");
+  const speakingRef = useRef(false);
+  const listenTimer = useRef<number | undefined>(undefined);
+
+  const stopListening = useCallback(() => {
+    window.clearTimeout(listenTimer.current);
+    try {
+      recRef.current?.abort();
+    } catch {
+      /* already stopped */
+    }
+    recRef.current = null;
+    setListening(false);
+  }, []);
+
   const listen = useCallback(() => {
-    if (!SpeechRecognitionImpl || listening) return;
+    if (!SpeechRecognitionImpl || recRef.current || speakingRef.current) return;
     const rec = new SpeechRecognitionImpl();
     rec.lang = navigator.language || "en-US";
     rec.interimResults = false;
     rec.maxAlternatives = 1;
     rec.onresult = (e: { results: { 0: { transcript: string } }[] }) => {
-      const text = e.results[0][0].transcript;
-      if (text.trim()) sendText(text);
+      const text = e.results[0][0].transcript.trim();
+      if (!text) return;
+      if (isEcho(text, lastAgentRef.current)) return; // it heard the speaker, not the visitor
+      sendTextRef.current(text);
     };
-    rec.onend = () => setListening(false);
-    rec.onerror = () => setListening(false);
+    rec.onend = () => {
+      recRef.current = null;
+      setListening(false);
+    };
+    rec.onerror = rec.onend;
+    recRef.current = rec;
     setListening(true);
     rec.start();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [listening]);
+  }, []);
 
+  /** Speak a reply; reopen the mic only if a reply is expected, after the room has gone quiet. */
   const say = useCallback(
-    (text: string) => {
-      if (!speak || !("speechSynthesis" in window)) {
-        if (handsFreeRef.current && convoRef.current) window.setTimeout(listen, 300);
-        return;
-      }
+    (text: string, expectsReply: boolean) => {
+      lastAgentRef.current = text;
+      stopListening();
+      const reopen = () => {
+        if (expectsReply && handsFreeRef.current && convoRef.current) listenTimer.current = window.setTimeout(listen, 700);
+      };
+      if (!speak || !("speechSynthesis" in window)) return reopen();
       window.speechSynthesis.cancel();
       const u = new SpeechSynthesisUtterance(text);
       u.rate = 1.02;
-      u.onend = () => {
-        if (handsFreeRef.current && convoRef.current) listen();
+      speakingRef.current = true;
+      u.onend = u.onerror = () => {
+        speakingRef.current = false;
+        reopen();
       };
       window.speechSynthesis.speak(u);
     },
-    [speak, listen],
+    [speak, listen, stopListening],
   );
   const sayRef = useRef(say);
   sayRef.current = say;
+  const sendTextRef = useRef<(t: string) => void>(() => undefined);
 
   /* ---------------- overlay ---------------- */
   const draw = useCallback((faces: Face[], fw: number, fh: number) => {
@@ -175,7 +206,7 @@ export default function Kiosk({ health }: { health: Health | null }) {
           add({ who: "event", text: msg.person ? `Recognised ${msg.person.name} (${msg.person.role}) · ${(msg.similarity * 100).toFixed(0)}% match` : "New visitor - not in the gallery" });
           break;
         case "agent_mode":
-          setMode(msg.mode === "ClaudeReceptionist" ? "Claude" : "Offline script");
+          setMode(msg.label || (msg.mode === "ClaudeReceptionist" ? "Claude" : "Offline script"));
           break;
         case "agent_thinking":
           setThinking(true);
@@ -183,7 +214,7 @@ export default function Kiosk({ health }: { health: Health | null }) {
         case "agent":
           setThinking(false);
           add({ who: "agent", text: msg.text });
-          sayRef.current(msg.text);
+          sayRef.current(msg.text, msg.expects_reply !== false);
           break;
         case "error":
           setWsError(msg.message);
@@ -200,7 +231,17 @@ export default function Kiosk({ health }: { health: Health | null }) {
     };
   }, [running, ready, liveness, capture, draw]);
 
-  useEffect(() => () => window.speechSynthesis?.cancel(), []);
+  useEffect(
+    () => () => {
+      window.speechSynthesis?.cancel();
+      stopListening();
+    },
+    [stopListening],
+  );
+  // Stopping the camera or turning hands-free off also closes the microphone.
+  useEffect(() => {
+    if (!running || !handsFree) stopListening();
+  }, [running, handsFree, stopListening]);
 
   const sendText = (text: string) => {
     const ws = wsRef.current;
@@ -208,11 +249,13 @@ export default function Kiosk({ health }: { health: Health | null }) {
     add({ who: "user", text });
     ws.send(JSON.stringify({ type: "say", text }));
   };
+  sendTextRef.current = sendText;
 
   const reset = () => {
     wsRef.current?.send(JSON.stringify({ type: "reset" }));
     setLines([]);
     window.speechSynthesis?.cancel();
+    stopListening();
   };
 
   const steps = 3;
@@ -262,7 +305,7 @@ export default function Kiosk({ health }: { health: Health | null }) {
           <div className="card-head">
             <div>
               <h2>Receptionist</h2>
-              <p>{mode ? `Agent: ${mode}` : health?.claude ? `Powered by ${health.claude_model}` : "Offline mode (no Claude API key)"}</p>
+              <p>{mode ? `Agent: ${mode}` : health?.llm?.provider ? `Powered by ${health.llm.label} · ${health.llm.model}` : "Offline mode - add a free GROQ_API_KEY for a full AI receptionist"}</p>
             </div>
             <span className={`pill ${state.state === "conversation" ? "pill-good" : state.state === "liveness" ? "pill-warn" : ""}`}>{state.state}</span>
           </div>
@@ -282,7 +325,7 @@ export default function Kiosk({ health }: { health: Health | null }) {
             }}
           >
             {SpeechRecognitionImpl && (
-              <button type="button" className={`btn mic${listening ? " live" : ""}`} onClick={listen} title="Speak" disabled={state.state !== "conversation"}>
+              <button type="button" className={`btn mic${listening ? " live" : ""}`} onClick={() => (listening ? stopListening() : listen())} title={listening ? "Stop listening" : "Speak"} disabled={state.state !== "conversation"}>
                 <Icon name="mic" />
               </button>
             )}
@@ -297,4 +340,13 @@ export default function Kiosk({ health }: { health: Health | null }) {
       </section>
     </div>
   );
+}
+
+/** True when the transcript is (mostly) the receptionist's own last sentence picked up by the mic. */
+export function isEcho(heard: string, spoken: string): boolean {
+  const words = (t: string) => t.toLowerCase().replace(/[^a-z0-9' ]+/g, " ").split(/\s+/).filter(Boolean);
+  const h = words(heard);
+  const said = new Set(words(spoken));
+  if (h.length < 2 || said.size === 0) return false; // a short "hi" / "yes" is a real answer
+  return h.filter((w) => said.has(w)).length / h.length >= 0.75;
 }

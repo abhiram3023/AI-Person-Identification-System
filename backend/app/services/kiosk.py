@@ -21,6 +21,7 @@ from ..core import AppContext, decode_image, face_crop
 from ..vision import quality as q
 from ..vision.liveness import LivenessChallenge
 from ..vision.tracker import FaceTracker, Track
+from . import llm
 from .agent import VisitorContext, make_receptionist
 
 log = logging.getLogger("app.kiosk")
@@ -59,7 +60,8 @@ class KioskSession:
                 log.exception("receptionist error")
                 text = "Sorry, something went wrong. Please contact reception staff."
             if text:
-                await self.send({"type": "agent", "text": text})
+                # expects_reply tells hands-free mode whether to reopen the microphone.
+                await self.send({"type": "agent", "text": text, "expects_reply": bool(getattr(self.agent, "expects_reply", True))})
 
     async def reset(self, reason: str = "") -> None:
         self.state = "idle"
@@ -136,7 +138,7 @@ class KioskSession:
         for _, emb, aligned in tr.samples[:5]:
             samples.append((emb, aligned))
         self.visitor = VisitorContext(person=person, similarity=sim if person else None, liveness=liveness, snapshot_path=snapshot, face_samples=samples)
-        self.ctx.db.add_sighting(person["id"] if person else None, "kiosk", sim if person else None, liveness, snapshot)
+        self.ctx.db.add_sighting(person["id"] if person else None, "kiosk", sim if person else None, liveness, snapshot, tr.template())
         self.ctx.hub.publish(
             "sighting",
             {"person_id": person["id"] if person else None, "name": person["name"] if person else "Unknown visitor", "similarity": round(sim, 3) if person else None, "liveness": liveness, "snapshot": snapshot},
@@ -145,7 +147,9 @@ class KioskSession:
         await self.send({"type": "identified", "person": {"id": person["id"], "name": person["name"], "role": person["role"]} if person else None, "similarity": round(sim, 3) if person else None})
         await self._state("")
         self.agent = make_receptionist(self.ctx, self.visitor)
-        await self.send({"type": "agent_mode", "mode": type(self.agent).__name__})
+        info = llm.describe()
+        label = f"{info['label']} ({info['model']})" if info["provider"] else "Offline script"
+        await self.send({"type": "agent_mode", "mode": type(self.agent).__name__, "label": label})
         await self._agent_say(self.agent.start)
 
     # ------------------------------------------------------------------ dialogue

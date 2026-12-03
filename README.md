@@ -95,9 +95,19 @@ python run.py
 
 The first run downloads the two face models (~39 MB, from OpenCV's official model zoo) and builds the dashboard. It then opens http://localhost:8000.
 
-### 4. Optional: turn on Claude
+### 4. Optional: turn on the AI receptionist (free)
 
-Copy `backend/.env.example` to `backend/.env` and set `ANTHROPIC_API_KEY`. Restart. The sidebar shows **Claude agent on**.
+Without a key the receptionist runs a fixed offline script. For real conversation and natural-language search, add any one provider:
+
+| Provider | Cost | Key |
+|---|---|---|
+| **Groq** (recommended) | free tier: 8,000 tokens/min and 1,000 requests/day (measured Dec 2026), about 5 replies a minute | [console.groq.com](https://console.groq.com) → API Keys. Default model `openai/gpt-oss-120b`; Groq retires models, so set `LLM_MODEL` if it disappears |
+| Google Gemini | free tier | [aistudio.google.com/apikey](https://aistudio.google.com/apikey) |
+| OpenRouter | free models | [openrouter.ai/keys](https://openrouter.ai/keys) |
+| Ollama | free, runs offline on your laptop | no key: install [ollama.com](https://ollama.com), `ollama pull llama3.1`, set `LLM_PROVIDER=ollama` |
+| Claude | paid | `ANTHROPIC_API_KEY`; also writes the video scene descriptions |
+
+Copy `backend/.env.example` to `backend/.env`, paste the key (for example `GROQ_API_KEY=gsk_...`) and restart. The sidebar then shows **Groq agent on**. The same tools and permission checks apply whichever model is used, so a model can never approve a visit or issue a pass by itself.
 
 ---
 

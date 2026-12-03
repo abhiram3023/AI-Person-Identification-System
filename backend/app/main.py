@@ -55,7 +55,7 @@ def create_app(load_engine: bool = True, start_workers: bool = True) -> FastAPI:
         log.info(
             "ready: %d people, %d face samples, face engine %s, receptionist: %s",
             ctx.gallery.people_count(), len(ctx.gallery), "loaded" if ctx.engine else "MISSING",
-            "Claude " + settings.claude_model if llm.claude_configured() else "offline scripted mode",
+            f"{llm.describe()['label']} {llm.model_name()}" if llm.provider() else "offline scripted mode",
         )
         yield
         stop.set()

@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS sightings (
     similarity    REAL,
     liveness      TEXT NOT NULL DEFAULT 'not_checked',
     snapshot_path TEXT,
+    embedding     BLOB,                                -- face fingerprint, lets unknown visits be relabelled later
     ts            TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_sightings_ts ON sightings(ts);
@@ -58,7 +59,18 @@ CREATE TABLE IF NOT EXISTS visits (
     status        TEXT NOT NULL,                      -- pending | approved | denied | checked_in
     snapshot_path TEXT,
     created_at    TEXT NOT NULL,
-    decided_at    TEXT
+    decided_at    TEXT,
+    checked_out_at TEXT
+);
+
+-- Face samples captured at the kiosk while a visit waits for host approval. They become the
+-- guest identity when the host approves, and are deleted if the visit is denied or expires.
+CREATE TABLE IF NOT EXISTS visit_samples (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    visit_id    INTEGER NOT NULL REFERENCES visits(id) ON DELETE CASCADE,
+    embedding   BLOB NOT NULL,
+    thumb_path  TEXT,
+    created_at  TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS memories (
@@ -153,6 +165,16 @@ class Database:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.executescript(SCHEMA)
+            self._migrate()
+
+    def _migrate(self) -> None:
+        """Add columns introduced after a database was first created."""
+        cols = {r[1] for r in self._conn.execute("PRAGMA table_info(sightings)")}
+        if "embedding" not in cols:
+            self._conn.execute("ALTER TABLE sightings ADD COLUMN embedding BLOB")
+        cols = {r[1] for r in self._conn.execute("PRAGMA table_info(visits)")}
+        if "checked_out_at" not in cols:
+            self._conn.execute("ALTER TABLE visits ADD COLUMN checked_out_at TEXT")
 
     # ------------------------------------------------------------------ low level
     def execute(self, sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:
@@ -232,7 +254,15 @@ class Database:
         self.execute("DELETE FROM appearances WHERE person_id=?", (person_id,))
         self.execute("DELETE FROM visits WHERE person_id=?", (person_id,))
         self.execute("DELETE FROM people WHERE id=?", (person_id,))
-        return [p for p in paths if p]
+        paths = [p for p in paths if p]
+        # The same photo can be referenced elsewhere (a visit snapshot is also the snapshot of the
+        # front-desk sighting that started it). Those rows must not keep pointing at a deleted file.
+        if paths:
+            marks = ",".join("?" * len(paths))
+            self.execute(f"UPDATE sightings SET snapshot_path=NULL, embedding=NULL WHERE snapshot_path IN ({marks})", paths)
+            self.execute(f"UPDATE visits SET snapshot_path=NULL WHERE snapshot_path IN ({marks})", paths)
+            self.execute(f"UPDATE unknown_clusters SET thumb_path=NULL WHERE thumb_path IN ({marks})", paths)
+        return paths
 
     # ------------------------------------------------------------------ samples
     def add_sample(self, person_id: int, embedding: np.ndarray, pose: str, quality: float, thumb_path: str | None) -> int:
@@ -257,14 +287,18 @@ class Database:
         return {r["pose"]: r["n"] for r in rows}
 
     # ------------------------------------------------------------------ sightings
-    def add_sighting(self, person_id: int | None, source: str, similarity: float | None, liveness: str, snapshot_path: str | None) -> int:
+    def add_sighting(
+        self, person_id: int | None, source: str, similarity: float | None, liveness: str,
+        snapshot_path: str | None, embedding: np.ndarray | None = None,
+    ) -> int:
         return self.insert(
-            "INSERT INTO sightings(person_id, source, similarity, liveness, snapshot_path, ts) VALUES (?,?,?,?,?,?)",
-            (person_id, source, similarity, liveness, snapshot_path, now_iso()),
+            "INSERT INTO sightings(person_id, source, similarity, liveness, snapshot_path, embedding, ts) VALUES (?,?,?,?,?,?,?)",
+            (person_id, source, similarity, liveness, snapshot_path, to_blob(embedding) if embedding is not None else None, now_iso()),
         )
 
     def list_sightings(self, limit: int = 200, person_id: int | None = None) -> list[dict]:
-        sql = """SELECT g.*, p.name AS person_name, p.role AS person_role FROM sightings g
+        sql = """SELECT g.id, g.person_id, g.source, g.similarity, g.liveness, g.snapshot_path, g.ts,
+                        p.name AS person_name, p.role AS person_role FROM sightings g
                  LEFT JOIN people p ON p.id = g.person_id"""
         params: list[Any] = []
         if person_id is not None:
@@ -305,9 +339,50 @@ class Database:
 
     def visit_history(self, person_id: int, limit: int = 5) -> list[dict]:
         return self.query(
-            """SELECT v.created_at, v.purpose, v.status, h.name AS host_name FROM visits v
+            """SELECT v.created_at, v.purpose, v.status, v.decided_at, v.checked_out_at, h.name AS host_name FROM visits v
                LEFT JOIN people h ON h.id = v.host_id WHERE v.person_id = ? ORDER BY v.created_at DESC LIMIT ?""",
             (person_id, limit),
+        )
+
+    def add_visit_sample(self, visit_id: int, embedding: np.ndarray, thumb_path: str | None) -> int:
+        return self.insert(
+            "INSERT INTO visit_samples(visit_id, embedding, thumb_path, created_at) VALUES (?,?,?,?)",
+            (visit_id, to_blob(embedding), thumb_path, now_iso()),
+        )
+
+    def visit_samples(self, visit_id: int) -> list[tuple[np.ndarray, str | None]]:
+        rows = self.query("SELECT embedding, thumb_path FROM visit_samples WHERE visit_id=? ORDER BY id", (visit_id,))
+        return [(from_blob(r["embedding"]), r["thumb_path"]) for r in rows]
+
+    def delete_visit_samples(self, visit_id: int, keep_files: bool = False) -> list[str]:
+        paths = [] if keep_files else [r["thumb_path"] for r in self.query("SELECT thumb_path FROM visit_samples WHERE visit_id=?", (visit_id,)) if r["thumb_path"]]
+        self.execute("DELETE FROM visit_samples WHERE visit_id=?", (visit_id,))
+        return paths
+
+    def stale_visit_sample_visits(self, hours: int = 24) -> list[int]:
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat(timespec="seconds")
+        return [r["visit_id"] for r in self.query("SELECT DISTINCT visit_id FROM visit_samples WHERE created_at < ?", (cutoff,))]
+
+    def open_visit(self, person_id: int) -> dict | None:
+        """The person's current check-in that has not been checked out."""
+        return self.one(
+            """SELECT v.*, h.name AS host_name FROM visits v LEFT JOIN people h ON h.id = v.host_id
+               WHERE v.person_id = ? AND v.status = 'checked_in' AND v.checked_out_at IS NULL
+               ORDER BY v.created_at DESC LIMIT 1""",
+            (person_id,),
+        )
+
+    def check_out(self, visit_id: int) -> str:
+        ts = now_iso()
+        self.execute("UPDATE visits SET checked_out_at=? WHERE id=?", (ts, visit_id))
+        return ts
+
+    def approval_for(self, person_id: int) -> dict | None:
+        """The host approval that created a guest's pass."""
+        return self.one(
+            """SELECT v.*, h.name AS host_name FROM visits v LEFT JOIN people h ON h.id = v.host_id
+               WHERE v.person_id = ? AND v.status = 'approved' ORDER BY v.created_at DESC LIMIT 1""",
+            (person_id,),
         )
 
     # ------------------------------------------------------------------ memories

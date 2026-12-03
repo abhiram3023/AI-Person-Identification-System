@@ -41,7 +41,7 @@ export default function App() {
   }, [tick]);
 
   const connected = useEvents((e: HubEvent) => {
-    if (e.type === "visit.pending" || e.type === "sighting" || e.type === "visit.decided" || e.type === "visit.checked_in" || e.type === "host.notified") {
+    if (e.type === "visit.pending" || e.type === "sighting" || e.type === "visit.decided" || e.type === "visit.checked_in" || e.type === "host.notified" || e.type === "guest.issued" || e.type === "visit.checked_out") {
       toast(String(e.message ?? (e.type === "sighting" ? `${e.name} at the front desk` : e.type)));
     }
     if (e.type === "video.progress" && e.status === "done") toast(`Video indexed: ${e.appearances} appearances found`);
@@ -87,7 +87,7 @@ export default function App() {
           {health && (
             <>
               <div className="row"><span className="dot" style={{ background: health.face_engine ? "var(--good)" : "var(--bad)" }} />Face engine {health.face_engine ? "ready" : "missing models"}</div>
-              <div className="row"><span className="dot" style={{ background: health.claude ? "var(--good)" : "var(--text-3)" }} />{health.claude ? "Claude agent on" : "Offline agent mode"}</div>
+              <div className="row"><span className="dot" style={{ background: health.llm?.provider ? "var(--good)" : "var(--text-3)" }} />{health.llm?.provider ? `${health.llm.label} agent on` : "Offline agent mode"}</div>
             </>
           )}
         </div>

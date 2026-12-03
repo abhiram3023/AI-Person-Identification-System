@@ -173,3 +173,246 @@ def test_claude_receptionist_runs_tool_loop(ctx, monkeypatch):
     tool_result = bot.messages[2]["content"][0]
     assert tool_result["tool_use_id"] == "t1" and "Alice Smith" in tool_result["content"]
     assert bot.messages[0]["content"].startswith("<kiosk_event>")
+
+
+def test_scripted_followups_after_check_in(ctx):
+    """Regression for the 'You're all set' loop: a checked-in guest asks about their host."""
+    host = ctx.db.create_person("Atal Bihari Vajpayee", notes="Room 4B, 2nd floor")
+    guest = ctx.db.create_person("Abhiram", role="guest", host_id=host, expires_at="2999-01-01T00:00:00+00:00")
+    v = VisitorContext(person=ctx.db.get_person(guest), similarity=0.83, liveness="passed", snapshot_path=None)
+    bot = ScriptedReceptionist(FrontDeskTools(ctx, v))
+    greeting = bot.start()
+    assert "Welcome back, Abhiram" in greeting and "Atal Bihari Vajpayee know you're here" in greeting
+    assert bot.expects_reply
+
+    meet = bot.respond("when can i meet Atal Bihari Vajpayee")
+    assert "let Atal Bihari Vajpayee know" in meet and not bot.expects_reply
+    room = bot.respond("room number?")
+    assert "Room 4B, 2nd floor" in room
+    # the same host is paged only once per conversation
+    paged = ctx.db.query("SELECT * FROM audit_log WHERE action='host.notified'")
+    assert len(paged) == 1
+    assert "You're welcome" in bot.respond("thanks") and not bot.expects_reply
+    assert "offline mode" in bot.respond("what's the wifi password?")
+
+
+def test_ask_includes_front_desk_visits(ctx):
+    """'When did Abhiram visit?' must find kiosk visits, not only video appearances."""
+    pid = ctx.db.create_person("Abhiram", role="guest")
+    ctx.db.add_sighting(pid, "kiosk", 0.83, "passed", None)
+    ctx.db.add_sighting(pid, "kiosk", 0.86, "passed", None)
+    res = search.ask(ctx, "when did abhiram visit")
+    assert len(res["desk_visits"]) == 2 and res["results"] == []
+    assert "at the front desk 2 time(s): today" in res["answer"]
+    assert "Not seen in any indexed video" in res["answer"]
+
+
+def test_ask_unknown_name_does_not_return_everyone(ctx):
+    a = ctx.db.create_person("Alice Smith")
+    vid = _video(ctx)
+    _appearance(ctx, vid, 0, 5, unit(1), person_id=a)
+    res = search.ask(ctx, "when did Zorro appear")
+    # keyword planner finds no registered name -> treated as text; must not list Alice
+    assert all(r["person_name"] != "Alice Smith" for r in res["results"])
+
+
+def test_registering_someone_relabels_their_unknown_desk_visits(ctx):
+    """Visits made before someone had a pass/registration become theirs once they're enrolled."""
+    from app.services.clustering import backfill_person
+
+    me, other = unit(60), unit(61)
+    early = [ctx.db.add_sighting(None, "kiosk", None, "passed", None, near(me, i)) for i in range(3)]
+    stranger = ctx.db.add_sighting(None, "kiosk", None, "passed", None, near(other, 9))
+    spoof = ctx.db.add_sighting(None, "kiosk", None, "failed", None, near(me, 8))  # failed liveness
+    pid = ctx.db.create_person("Abhiram", role="guest")
+    ctx.db.add_sample(pid, near(me, 20), "frontal", 1.0, None)
+    backfill_person(ctx, pid)
+    owner = {r["id"]: r["person_id"] for r in ctx.db.query("SELECT id, person_id FROM sightings")}
+    assert all(owner[s] == pid for s in early)
+    assert owner[stranger] is None  # someone else stays unknown
+    assert owner[spoof] is None  # never attribute a failed liveness check
+    assert len(ctx.db.list_sightings(10, pid)) == 3
+    assert "embedding" not in ctx.db.list_sightings(1)[0]  # BLOB never leaks into API rows
+    assert search.ask(ctx, "when did abhiram visit")["answer"].startswith("Abhiram was at the front desk 3 time(s)")
+
+
+def test_forgetting_a_guest_clears_shared_snapshot_references(ctx):
+    """The visit snapshot is also the snapshot of the unknown sighting that started the visit."""
+    shared = "snapshots/shared.jpg"
+    sighting = ctx.db.add_sighting(None, "kiosk", None, "passed", shared, unit(70))
+    pid = ctx.db.create_person("Guest", role="guest")
+    ctx.db.create_visit("Guest", None, "x", shared, person_id=pid, status="approved")
+    assert delete_person(ctx, pid)
+    row = ctx.db.one("SELECT snapshot_path, embedding FROM sightings WHERE id=?", (sighting,))
+    assert row["snapshot_path"] is None and row["embedding"] is None  # no dangling photo, no face data left
+
+
+def _guest_with_approval(ctx):
+    host = ctx.db.create_person("matthew perry")
+    guest = ctx.db.create_person("Abhiram", role="guest", host_id=host, expires_at="2999-01-01T15:00:00+00:00")
+    vid = ctx.db.create_visit("Abhiram", host, "general visit", None, person_id=guest, status="pending")
+    ctx.db.set_visit_status(vid, "approved")
+    return host, guest
+
+
+def test_scripted_answers_approval_can_i_go_and_checks_out(ctx):
+    """Regression for the screenshot: 'can i go' / 'did matthew perry approve' / leaving."""
+    _, guest = _guest_with_approval(ctx)
+    v = VisitorContext(person=ctx.db.get_person(guest), similarity=0.87, liveness="passed", snapshot_path=None)
+    bot = ScriptedReceptionist(FrontDeskTools(ctx, v))
+    bot.start()
+    assert "matthew perry approved your visit at" in bot.respond("did matthew perry approve")
+    assert "You can go in" in bot.respond("can i go")
+    bye = bot.respond("ok bye, I'm leaving")
+    assert "checked out at" in bye and not bot.expects_reply
+    visit = ctx.db.query("SELECT * FROM visits WHERE person_id=? AND status='checked_in'", (guest,))[0]
+    assert visit["checked_out_at"]
+    # the same check-in is not duplicated when the guest is recognised again within the day
+    v2 = VisitorContext(person=ctx.db.get_person(guest), similarity=0.9, liveness="passed", snapshot_path=None)
+    FrontDeskTools(ctx, v2).check_in("again")
+    assert ctx.db.one("SELECT COUNT(*) n FROM visits WHERE person_id=? AND status='checked_in'", (guest,))["n"] == 2  # previous one was closed
+
+
+def test_search_answers_check_out_questions(ctx):
+    _, guest = _guest_with_approval(ctx)
+    v = VisitorContext(person=ctx.db.get_person(guest), similarity=0.87, liveness="passed", snapshot_path=None)
+    tools = FrontDeskTools(ctx, v)
+    tools.check_in("meeting")
+    ctx.db.add_sighting(guest, "kiosk", 0.87, "passed", None)
+    still = search.ask(ctx, "when did abhiram checked out")
+    assert still["plan"]["event"] == "check_out" and "has not checked out yet" in still["answer"]
+    tools.check_out()
+    done = search.ask(ctx, "when did abhiram checked out")
+    assert "checked out 1 time(s): today" in done["answer"] and done["desk_events"][0]["checked_out_at"]
+    assert search.ask(ctx, "when did abhiram check in")["answer"].startswith("Abhiram checked in 1 time(s): today")
+
+
+class _FakeOpenAI:
+    """Minimal stand-in for openai.OpenAI(...).chat.completions.create."""
+
+    def __init__(self, replies):
+        self.replies, self.calls = list(replies), []
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+    def _create(self, **kw):
+        self.calls.append(kw)
+        msg = self.replies.pop(0)
+        return SimpleNamespace(choices=[SimpleNamespace(message=msg)])
+
+
+def _tool_call(cid, name, args):
+    return SimpleNamespace(id=cid, function=SimpleNamespace(name=name, arguments=json.dumps(args)))
+
+
+def test_groq_receptionist_runs_tool_loop(ctx, monkeypatch):
+    from app.services.agent import CompatReceptionist
+
+    _, guest = _guest_with_approval(ctx)
+    fake = _FakeOpenAI([
+        SimpleNamespace(content=None, tool_calls=[_tool_call("c1", "get_visitor_profile", {})]),
+        SimpleNamespace(content="Yes, matthew perry approved your visit. You can go in!", tool_calls=None),
+    ])
+    monkeypatch.setattr(agent_mod.llm, "compat_client", lambda: fake)
+    monkeypatch.setattr(agent_mod.llm, "model_name", lambda: "openai/gpt-oss-120b")
+    v = VisitorContext(person=ctx.db.get_person(guest), similarity=0.87, liveness="passed", snapshot_path=None)
+    bot = CompatReceptionist(FrontDeskTools(ctx, v))
+    reply = bot.respond("did matthew perry approve?")
+    assert reply.startswith("Yes, matthew perry approved")
+    first = fake.calls[0]
+    assert first["model"] == "openai/gpt-oss-120b" and first["messages"][0]["role"] == "system"
+    assert {t["function"]["name"] for t in first["tools"]} >= {"check_out", "notify_host", "issue_guest_pass"}
+    tool_msg = bot.messages[2]
+    assert tool_msg["role"] == "tool" and tool_msg["tool_call_id"] == "c1" and '"host_approval"' in tool_msg["content"]
+
+
+def test_groq_search_planner_and_provider_selection(ctx, monkeypatch):
+    from app.services import llm
+
+    monkeypatch.setattr(llm.settings, "agent_mode", "auto")
+    monkeypatch.setattr(llm.settings, "llm_provider", "auto")
+    monkeypatch.setattr(llm, "_claude_available", lambda: False)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    assert llm.provider() is None  # no keys -> offline
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
+    assert llm.provider() == "groq" and llm.model_name() == "openai/gpt-oss-120b"
+    assert llm.describe()["label"] == "Groq"
+
+    ctx.db.create_person("Alice Smith")
+    plan = {"people": ["Alice Smith"], "unknown_only": False, "together": False, "text": "", "start_s": None,
+            "end_s": None, "event": "check_out", "explanation": "Asks when Alice left."}
+    fake = _FakeOpenAI([SimpleNamespace(content=json.dumps(plan), tool_calls=None)])
+    monkeypatch.setattr(llm, "compat_client", lambda: fake)
+    res = search.ask(ctx, "when did alice leave the office?")
+    assert res["planner"] == "groq" and res["plan"]["event"] == "check_out"
+    assert fake.calls[0]["response_format"] == {"type": "json_object"}
+
+
+def test_clean_reply_strips_leaked_reasoning():
+    from app.services.agent import clean_reply
+
+    leaked = ("Goodbye, Abhir...\n\nWe need to respond. The visitor is recognized, we have checked out. "
+              "Should greet and say goodbye. Should be short warm.Goodbye, Abhiram. Take care and have a safe day.")
+    assert clean_reply(leaked) == "Goodbye, Abhiram. Take care and have a safe day."
+    assert clean_reply("We should check the profile first.\n\nWelcome back, Abhiram!") == "Welcome back, Abhiram!"
+    assert clean_reply("Welcome back, Abhiram! You're checked in.") == "Welcome back, Abhiram! You're checked in."
+
+
+def test_clean_reply_collapses_repetition():
+    from app.services.agent import clean_reply
+
+    assert clean_reply("Goodbye, Abhiram. Have a safe safe safe safe    ...") == "Goodbye, Abhiram. Have a safe."
+
+
+def test_clean_reply_keeps_the_final_answer_after_false_starts():
+    from app.services.agent import clean_reply
+
+    assert clean_reply("Goodbye, Abhirir? Actually … you ... ... ...\n\nGoodbye, Abhiram. Take care!") == "Goodbye, Abhiram. Take care!"
+
+
+def test_llm_receptionists_check_in_in_code_before_the_model_speaks(ctx, monkeypatch):
+    """The model can't 'forget' check-in or falsely claim the host was told: the server does it first."""
+    from app.services.agent import CompatReceptionist
+
+    host, guest = _guest_with_approval(ctx)
+    fake = _FakeOpenAI([SimpleNamespace(content="Welcome back, Abhiram!", tool_calls=None)])
+    monkeypatch.setattr(agent_mod.llm, "compat_client", lambda: fake)
+    monkeypatch.setattr(agent_mod.llm, "model_name", lambda: "openai/gpt-oss-120b")
+    v = VisitorContext(person=ctx.db.get_person(guest), similarity=0.87, liveness="passed", snapshot_path=None)
+    CompatReceptionist(FrontDeskTools(ctx, v)).start()
+    assert ctx.db.open_visit(guest) is not None  # checked in without any tool call from the model
+    opening = fake.calls[0]["messages"][1]["content"]
+    assert "checked them in and their host matthew perry has been notified" in opening
+
+
+def test_why_did_someone_visit(ctx):
+    """Regression for 'why did abhiram visit': answer with the recorded reason, host and approval."""
+    host, guest = _guest_with_approval(ctx)  # approved visit with purpose "general visit"
+    ctx.db.execute("UPDATE visits SET purpose='medical emergency' WHERE person_id=?", (guest,))
+    ctx.db.add_sighting(guest, "kiosk", 0.87, "passed", None)
+    res = search.ask(ctx, "why did abhiram visit")
+    assert res["plan"]["event"] == "purpose"
+    assert res["answer"].startswith('Abhiram\'s recorded reason for visiting: "medical emergency" (to see matthew perry; approved today')
+    assert "at the front desk 1 time(s)" in res["answer"]
+    # plain "when" answers mention the reason too
+    assert 'Reason given: "medical emergency"' in search.ask(ctx, "when did abhiram visit")["answer"]
+    # and a returning guest's check-in carries the approved reason
+    v = VisitorContext(person=ctx.db.get_person(guest), similarity=0.9, liveness="passed", snapshot_path=None)
+    FrontDeskTools(ctx, v).check_in("front desk check-in")
+    assert ctx.db.open_visit(guest)["purpose"] == "medical emergency"
+
+
+def test_why_with_no_reason_recorded(ctx):
+    pid = ctx.db.create_person("Alice Smith")
+    ctx.db.add_sighting(pid, "kiosk", 0.8, "passed", None)
+    assert search.ask(ctx, "why did alice come")["answer"].startswith("No reason was recorded for Alice Smith's visits.")
+
+
+def test_check_in_answers_mention_the_reason(ctx):
+    host, guest = _guest_with_approval(ctx)
+    ctx.db.execute("UPDATE visits SET purpose='medical emergency' WHERE person_id=?", (guest,))
+    v = VisitorContext(person=ctx.db.get_person(guest), similarity=0.9, liveness="passed", snapshot_path=None)
+    FrontDeskTools(ctx, v).check_in("front desk check-in")
+    ans = search.ask(ctx, "when did abhiram check in")["answer"]
+    assert ans.startswith("Abhiram checked in 1 time(s): today") and 'Reason given: "medical emergency"' in ans

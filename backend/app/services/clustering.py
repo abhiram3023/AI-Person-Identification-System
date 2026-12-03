@@ -97,4 +97,54 @@ def backfill_person(ctx: AppContext, person_id: int) -> int:
             ctx.db.execute("DELETE FROM unknown_clusters WHERE id=?", (cid,))
     if updated:
         ctx.db.audit("system", "appearances.backfilled", {"person_id": person_id, "count": updated})
+    backfill_sightings(ctx, person_id, gallery)
+    return updated
+
+
+def _sighting_embedding(ctx: AppContext, row: dict) -> np.ndarray | None:
+    """Fingerprint of an unknown front-desk visit. Older rows only have a snapshot photo:
+    embed it once and store the result so the next backfill is a plain vector comparison."""
+    if row["embedding"] is not None:
+        return from_blob(row["embedding"])
+    if not row["snapshot_path"] or ctx.engine is None:
+        return None
+    import cv2
+
+    try:
+        img = cv2.imread(str(ctx.media.path(row["snapshot_path"])))
+    except ValueError:
+        return None
+    obs = ctx.engine.analyze(img) if img is not None else []
+    if not obs:
+        return None
+    emb = obs[0].embedding
+    ctx.db.execute("UPDATE sightings SET embedding=? WHERE id=?", (to_blob(emb), row["id"]))
+    return emb
+
+
+def backfill_sightings(ctx: AppContext, person_id: int, gallery: np.ndarray | None = None) -> int:
+    """Relabel earlier 'Unknown visitor' front-desk visits that were this person.
+
+    Only visits that passed (or skipped) the liveness check are relabelled: a failed check
+    means the face may have been a photo, so it is never attributed to anyone.
+    """
+    if gallery is None:
+        embs = ctx.db.person_embeddings(person_id)
+        if not embs:
+            return 0
+        gallery = np.stack(embs)
+    rows = ctx.db.query(
+        "SELECT id, embedding, snapshot_path FROM sightings WHERE person_id IS NULL AND liveness != 'failed'"
+    )
+    updated = 0
+    for r in rows:
+        emb = _sighting_embedding(ctx, r)
+        if emb is None:
+            continue
+        sim = float(np.max(gallery @ emb))
+        if sim >= ctx.settings.match_threshold:
+            ctx.db.execute("UPDATE sightings SET person_id=?, similarity=? WHERE id=?", (person_id, round(sim, 4), r["id"]))
+            updated += 1
+    if updated:
+        ctx.db.audit("system", "sightings.backfilled", {"person_id": person_id, "count": updated})
     return updated
