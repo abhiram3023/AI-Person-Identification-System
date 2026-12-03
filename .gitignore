@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+
+# Runtime data (faces, videos, database) - never commit biometric data
+backend/data/
+backend/models/*.onnx
+eval_reports/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Secrets
+.env
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Legacy runtime folders
+legacy/TrainingImage/
+legacy/TrainingImageLabel/
+legacy/PersonDetails/
+legacy/IdentificationRecords/
+
+# Local tooling
+.claude/
+*.tsbuildinfo
